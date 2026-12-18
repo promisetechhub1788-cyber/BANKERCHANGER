@@ -41,8 +41,13 @@ jest.mock('../market/MarketOddsBar', () => ({
 
 // Mock CountdownTimer — control output per test
 const mockCountdownState = jest.fn<string, []>();
-jest.mock('../../hooks/useMarketCountdown', () => ({
-  useMarketCountdown: () => mockCountdownState(),
+jest.mock('../ui/CountdownTimer', () => ({
+  CountdownTimer: ({ label }: { label?: string }) => (
+    <div data-testid="countdown-timer">
+      {label && <span>{label}</span>}
+      <span>{mockCountdownState()}</span>
+    </div>
+  ),
 }));
 
 // ── Fixtures ──────────────────────────────────────────────────────────────────
@@ -172,6 +177,16 @@ describe('MarketCard', () => {
       // total_pool 1000000000 stroops = 100 XLM
       render(<MarketCard market={makeMarket({ total_pool: '1000000000' })} />);
       expect(screen.getByText(/100.*xlm pooled/i)).toBeInTheDocument();
+    });
+
+    it('shows bet count with boxing glove and formatted with commas for > 999', () => {
+      render(<MarketCard market={makeMarket({ bet_count: 1234 } as any)} />);
+      expect(screen.getByText('🥊 1,234 bets')).toBeInTheDocument();
+    });
+
+    it('shows bet count for <= 999 without comma separator', () => {
+      render(<MarketCard market={makeMarket({ bet_count: 42 } as any)} />);
+      expect(screen.getByText('🥊 42 bets')).toBeInTheDocument();
     });
   });
 });

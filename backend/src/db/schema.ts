@@ -1,6 +1,7 @@
 import {
   pgTable,
   serial,
+  bigserial,
   text,
   numeric,
   boolean,
@@ -10,7 +11,6 @@ import {
   date,
   uniqueIndex,
   index,
-  primaryKey,
 } from 'drizzle-orm/pg-core';
 
 export const markets = pgTable(
@@ -56,6 +56,7 @@ export const bets = pgTable(
     side: text('side').notNull(),
     amount: numeric('amount').notNull(),
     amount_xlm: numeric('amount_xlm').default('0'),
+    odds_snapshot: jsonb('odds_snapshot'),
     placed_at: timestamp('placed_at', { withTimezone: true }).defaultNow(),
     claimed: boolean('claimed').default(false),
     claimed_at: timestamp('claimed_at', { withTimezone: true }),
@@ -132,6 +133,19 @@ export const oracle_reports = pgTable(
   }),
 );
 
+export const registered_oracles = pgTable(
+  'registered_oracles',
+  {
+    oracle_address: text('oracle_address').primaryKey(),
+    public_key: text('public_key').notNull(),
+    active: boolean('active').notNull().default(true),
+    created_at: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => ({
+    active_idx: index('registered_oracles_active_idx').on(table.active),
+  }),
+);
+
 export const notification_jobs = pgTable(
   'notification_jobs',
   {
@@ -182,6 +196,7 @@ export const users = pgTable(
     two_factor_secret: text('two_factor_secret'), // AES-GCM encrypted
     role: text('role').default('user'), // 'user' | 'admin'
     session_version: integer('session_version').default(0),
+    password_version: integer('password_version').default(0),
     created_at: timestamp('created_at', { withTimezone: true }).defaultNow(),
     updated_at: timestamp('updated_at', { withTimezone: true }).defaultNow(),
   },
@@ -189,6 +204,15 @@ export const users = pgTable(
     email_idx: uniqueIndex('users_email_idx').on(table.email),
   }),
 );
+
+export const user_notification_settings = pgTable('user_notification_settings', {
+  user_id: text('user_id').primaryKey().references(() => users.id, { onDelete: 'cascade' }),
+  email_enabled: boolean('email_enabled').notNull().default(true),
+  push_enabled: boolean('push_enabled').notNull().default(true),
+  settings: jsonb('settings').notNull().default({}),
+  created_at: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  updated_at: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+});
 
 export const user_sessions = pgTable(
   'user_sessions',
@@ -394,6 +418,78 @@ export const user_notifications = pgTable(
   }),
 );
 
+export const webhook_subscriptions = pgTable(
+  'webhook_subscriptions',
+  {
+    id: text('id').primaryKey(),
+    user_id: text('user_id'),
+    url: text('url').notNull(),
+    secret: text('secret').notNull(),
+    topics: text('topics').array().notNull(),
+    description: text('description'),
+    status: text('status').notNull().default('active'),
+    created_at: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => ({
+    user_id_idx: index('webhook_subscriptions_user_id_idx').on(table.user_id),
+    status_idx: index('webhook_subscriptions_status_idx').on(table.status),
+  }),
+);
+
+export const webhook_deliveries = pgTable(
+  'webhook_deliveries',
+  {
+    id: bigserial('id', { mode: 'number' }).primaryKey(),
+    webhook_id: text('webhook_id').notNull(),
+    target_url: text('target_url').notNull(),
+    signing_secret: text('signing_secret').notNull(),
+    event_type: text('event_type').notNull(),
+    event_key: text('event_key').notNull(),
+    payload: jsonb('payload').notNull(),
+    status: text('status').notNull().default('pending'),
+    attempt_count: integer('attempt_count').notNull().default(0),
+    retry_count: integer('retry_count').notNull().default(0),
+    next_attempt_at: timestamp('next_attempt_at', { withTimezone: true }).notNull().defaultNow(),
+    locked_at: timestamp('locked_at', { withTimezone: true }),
+    last_error_response_code: integer('last_error_response_code'),
+    last_error: text('last_error'),
+    created_at: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updated_at: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+    delivered_at: timestamp('delivered_at', { withTimezone: true }),
+  },
+  (table) => ({
+    unique_event_idx: uniqueIndex('webhook_deliveries_unique_event_idx').on(
+      table.webhook_id,
+      table.event_type,
+      table.event_key,
+    ),
+    status_attempt_idx: index('webhook_deliveries_status_attempt_idx').on(
+      table.status,
+      table.next_attempt_at,
+    ),
+    webhook_id_idx: index('webhook_deliveries_webhook_id_idx').on(table.webhook_id),
+  }),
+);
+
+export const refresh_token_issuances = pgTable(
+  'refresh_token_issuances',
+  {
+    id: serial('id').primaryKey(),
+    user_id: text('user_id').notNull().references(() => users.id),
+    token_hash: text('token_hash').notNull().unique(),
+    issued_at: timestamp('issued_at', { withTimezone: true }).notNull(),
+    expires_at: timestamp('expires_at', { withTimezone: true }).notNull(),
+    revoked_at: timestamp('revoked_at', { withTimezone: true }),
+    created_at: timestamp('created_at', { withTimezone: true }).defaultNow(),
+  },
+  (table) => ({
+    user_id_idx: index('refresh_token_issuances_user_id_idx').on(table.user_id),
+    token_hash_idx: index('refresh_token_issuances_token_hash_idx').on(table.token_hash),
+    issued_at_idx: index('refresh_token_issuances_issued_at_idx').on(table.issued_at),
+    user_revoked_idx: index('refresh_token_issuances_user_revoked_idx').on(table.user_id, table.revoked_at),
+  }),
+);
+
 export type Market = typeof markets.$inferSelect;
 export type NewMarket = typeof markets.$inferInsert;
 export type Bet = typeof bets.$inferSelect;
@@ -512,3 +608,5 @@ export type ReferralPayout = typeof referral_payouts.$inferSelect;
 export type NewReferralPayout = typeof referral_payouts.$inferInsert;
 export type UserNotification = typeof user_notifications.$inferSelect;
 export type NewUserNotification = typeof user_notifications.$inferInsert;
+export type RefreshTokenIssuance = typeof refresh_token_issuances.$inferSelect;
+export type NewRefreshTokenIssuance = typeof refresh_token_issuances.$inferInsert;

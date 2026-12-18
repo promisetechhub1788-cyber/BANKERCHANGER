@@ -7,21 +7,22 @@ import { MarketStatusBadge } from '../../../components/market/MarketStatusBadge'
 import { CountdownTimer } from '../../../components/ui/CountdownTimer';
 import { FighterCard } from '../../../components/market/FighterCard';
 import { OddsDisplay } from '../../../components/market/OddsDisplay';
-import { PoolBar } from '../../../components/market/PoolBar';
+import { MarketOddsBar } from '../../../components/market/MarketOddsBar';
 import { BetForm } from '../../../components/bet/BetForm';
 import { BetList } from '../../../components/bet/BetList';
 import { stellarExplorerUrl } from '../../../services/wallet';
 import { fetchBetsByMarket } from '../../../services/api';
 import { ClaimWinningsPanel } from '../../../components/market/ClaimWinningsPanel';
 import { useToast } from '../../../components/ui/ToastProvider';
-import { useAppStore } from '../../../store';
+import { MarketDetailSkeleton } from '../../../components/market/MarketDetailSkeleton';
 import type { Bet } from '../../../types';
+import { useWalletStore } from '../../../store/walletStore';
 
 export default function MarketDetailContent({ market_id }: { market_id: string }): JSX.Element {
   const { market, isLoading, error, isNotFound } = useMarket(market_id);
   const [recentBets, setRecentBets] = useState<Bet[]>([]);
   const [betsLoading, setBetsLoading] = useState(false);
-  const walletAddress = useAppStore((s) => s.walletAddress);
+  const walletAddress = useWalletStore((s) => s.address);
   const toast = useToast();
 
   useEffect(() => {
@@ -40,7 +41,7 @@ export default function MarketDetailContent({ market_id }: { market_id: string }
   }, [market_id, market?.status]);
 
   if (isLoading) {
-    return <main className="max-w-6xl mx-auto px-4 py-8 text-gray-400">Loading…</main>;
+    return <MarketDetailSkeleton />;
   }
 
   if (isNotFound) {
@@ -105,12 +106,13 @@ export default function MarketDetailContent({ market_id }: { market_id: string }
       />
 
       {/* Pool proportion bar */}
-      <PoolBar
+      <MarketOddsBar
         pool_a={market.pool_a}
         pool_b={market.pool_b}
         pool_draw={market.pool_draw}
         fighter_a={market.fighter_a}
         fighter_b={market.fighter_b}
+        size="lg"
       />
 
       {/* Main content grid */}

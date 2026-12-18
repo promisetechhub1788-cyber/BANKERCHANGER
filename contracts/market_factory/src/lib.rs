@@ -3,7 +3,9 @@
 //! BANKERCHANGER — MarketFactory Contract (Security-Audited)
 //! ============================================================
 
-use soroban_sdk::{contract, contractclient, contractimpl, Address, BytesN, Env, Map, Vec};
+extern crate alloc;
+
+use soroban_sdk::{contract, contractclient, contractimpl, Address, BytesN, Env, Map, Symbol, Vec};
 
 use boxmeout_shared::{
     errors::ContractError,
@@ -18,8 +20,16 @@ const MARKET_MAP: &str = "MARKET_MAP";
 const ADMIN: &str = "ADMIN";
 const PENDING_ADMIN: &str = "PENDING_ADMIN";
 const PENDING_ADMIN_EXPIRY: &str = "PENDING_ADMIN_EXPIRY";
+const ADMIN_TIMELOCK: &str = "ADMIN_TIMELOCK";
+const PENDING_ADMIN_UNLOCK: &str = "PENDING_ADMIN_UNLOCK";
 /// Two-step admin transfer must be accepted within this window (7 days) or it expires.
 const PENDING_ADMIN_TTL_SECS: u64 = 604_800;
+/// Default 24-hour time-lock between propose_admin and accept_admin (configurable).
+const DEFAULT_ADMIN_TIMELOCK_SECS: u64 = 86_400;
+/// Minimum number of seconds between "now" and a fight's scheduled_at.
+/// A fight must be at least 1 hour (3 600 s) in the future so that a meaningful
+/// betting window can open before the market locks.
+pub(crate) const MIN_MARKET_DURATION: u64 = 3_600;
 const ORACLE_WHITELIST: &str = "ORACLE_WHITELIST";
 const PAUSED: &str = "PAUSED";
 const DEFAULT_CONFIG: &str = "DEFAULT_CONFIG";
@@ -36,14 +46,30 @@ pub trait MarketInterface {
         fight: FightDetails,
         config: MarketConfig,
         treasury: Address,
+        tier: u32,
     ) -> Result<(), ContractError>;
     fn get_bets_by_address(env: Env, bettor: Address) -> Vec<BetRecord>;
     fn get_state(env: Env) -> Result<MarketState, ContractError>;
     fn upgrade(env: Env, admin: Address, new_wasm_hash: BytesN<32>) -> Result<(), ContractError>;
+    fn emergency_pause(env: Env, admin: Address) -> Result<(), ContractError>;
+    fn emergency_unpause(env: Env, admin: Address) -> Result<(), ContractError>;
+    fn get_status(env: Env) -> Result<MarketStatus, ContractError>;
+    fn get_market_status(env: Env) -> Result<MarketStatus, ContractError>;
+    fn refund_expired(env: Env, market_id: u64) -> Result<(), ContractError>;
+    fn cancel_market(env: Env, caller: Address, reason: soroban_sdk::String) -> Result<(), ContractError>;
+    fn finalize_resolution(env: Env, market_id: u64) -> Result<(), ContractError>;
 }
 
 #[contract]
 pub struct MarketFactory;
+
+/// Strips leading and trailing ASCII whitespace (spaces and control characters ≤ 0x20)
+/// from a byte slice without allocating.  Returns a sub-slice of the input.
+fn trim_ascii(s: &[u8]) -> &[u8] {
+    let start = s.iter().position(|&b| b > b' ').unwrap_or(s.len());
+    let end = s.iter().rposition(|&b| b > b' ').map(|i| i + 1).unwrap_or(0);
+    if start >= end { &[] } else { &s[start..end] }
+}
 
 impl MarketFactory {
     fn require_admin(env: &Env, caller: &Address) -> Result<(), ContractError> {
@@ -102,10 +128,13 @@ impl MarketFactory {
         let default_config = MarketConfig {
             min_bet_amount: config.default_min_bet,
             max_bet: config.default_max_bet,
+            max_bet_share_bps: 2_000,
             fee_bps: config.default_fee_bps,
             lock_before_secs: config.default_lock_before_secs,
             resolution_window: config.default_resolution_window,
             tier: 0,
+            dispute_cooldown_ledgers: 720,
+            dispute_cooldown_secs: 3_600,
         };
         env.storage()
             .persistent()
@@ -119,6 +148,20 @@ impl MarketFactory {
         env.storage()
             .persistent()
             .set(&OPEN_MARKETS, &Vec::<u64>::new(&env));
+        env.storage()
+            .persistent()
+            .set(&ADMIN_TIMELOCK, &DEFAULT_ADMIN_TIMELOCK_SECS);
+
+        env.storage().instance().extend_ttl(50_000, 100_000);
+        env.storage().persistent().extend_ttl(&ADMIN, 50_000, 100_000);
+        env.storage().persistent().extend_ttl(&TREASURY, 50_000, 100_000);
+        env.storage().persistent().extend_ttl(&ORACLE_WHITELIST, 50_000, 100_000);
+        env.storage().persistent().extend_ttl(&PAUSED, 50_000, 100_000);
+        env.storage().persistent().extend_ttl(&MARKET_COUNT, 50_000, 100_000);
+        env.storage().persistent().extend_ttl(&MARKET_MAP, 50_000, 100_000);
+        env.storage().persistent().extend_ttl(&DEFAULT_CONFIG, 50_000, 100_000);
+        env.storage().persistent().extend_ttl(&MARKET_WASM_HASH, 50_000, 100_000);
+        env.storage().persistent().extend_ttl(&OPEN_MARKETS, 50_000, 100_000);
         Ok(())
     }
 
@@ -134,9 +177,22 @@ impl MarketFactory {
     ) -> Result<(), ContractError> {
         admin.require_auth();
         Self::require_admin(&env, &admin)?;
+        let zero_hash = BytesN::from_array(&env, &[0u8; 32]);
+        if new_wasm_hash == zero_hash {
+            return Err(ContractError::InvalidMarketParameters);
+        }
+        let old_wasm_hash: BytesN<32> = env
+            .storage()
+            .persistent()
+            .get(&MARKET_WASM_HASH)
+            .unwrap_or(zero_hash);
         env.storage()
             .persistent()
             .set(&MARKET_WASM_HASH, &new_wasm_hash);
+        env.events().publish(
+            (Symbol::new(&env, "MarketWasmHashUpdated"), admin.clone()),
+            (old_wasm_hash, new_wasm_hash, admin),
+        );
         Ok(())
     }
 
@@ -163,8 +219,40 @@ impl MarketFactory {
         if fight.scheduled_at <= env.ledger().timestamp() {
             return Err(ContractError::InvalidTimeRange);
         }
+        // Enforce a minimum betting window: the fight must be scheduled at least
+        // MIN_MARKET_DURATION seconds from now so bettors have time to participate.
+        if fight.scheduled_at <= env.ledger().timestamp().saturating_add(MIN_MARKET_DURATION) {
+            return Err(ContractError::InvalidFightDate);
+        }
         if fight.fighter_a.len() == 0 || fight.fighter_b.len() == 0 {
             return Err(ContractError::InvalidMarketParameters);
+        }
+
+        // Validate fighter_a != fighter_b (case-insensitive, whitespace-trimmed).
+        // Leading/trailing ASCII spaces (0x20) are stripped before comparison so
+        // that e.g. " Fury " and "fury" are correctly detected as duplicates.
+        {
+            let len_a = fight.fighter_a.len() as usize;
+            let len_b = fight.fighter_b.len() as usize;
+            let mut bytes_a = alloc::vec![0u8; len_a];
+            let mut bytes_b = alloc::vec![0u8; len_b];
+            fight.fighter_a.copy_into_slice(&mut bytes_a);
+            fight.fighter_b.copy_into_slice(&mut bytes_b);
+            // Trim ASCII leading/trailing whitespace before comparison.
+            let trimmed_a = trim_ascii(&bytes_a);
+            let trimmed_b = trim_ascii(&bytes_b);
+            if trimmed_a.len() == trimmed_b.len() && !trimmed_a.is_empty() {
+                let mut is_dup = true;
+                for i in 0..trimmed_a.len() {
+                    if trimmed_a[i].to_ascii_lowercase() != trimmed_b[i].to_ascii_lowercase() {
+                        is_dup = false;
+                        break;
+                    }
+                }
+                if is_dup {
+                    return Err(ContractError::DuplicateFighterName);
+                }
+            }
         }
 
         // ── Config validation ─────────────────────────────
@@ -172,6 +260,9 @@ impl MarketFactory {
             return Err(ContractError::BelowMinimum);
         }
         if config.max_bet < config.min_bet_amount {
+            return Err(ContractError::InvalidMarketParameters);
+        }
+        if config.max_bet_share_bps == 0 || config.max_bet_share_bps > 10_000 {
             return Err(ContractError::InvalidMarketParameters);
         }
         // Tier 0 = untiered/default; any positive u32 is valid (e.g. 18, 20, etc.)
@@ -228,7 +319,7 @@ impl MarketFactory {
         let market_address = env
             .deployer()
             .with_address(env.current_contract_address(), salt)
-            .deploy(wasm_hash);
+            .deploy_v2(wasm_hash, ());
 
         let market_client = MarketClient::new(&env, &market_address);
         market_client.initialize(
@@ -237,6 +328,7 @@ impl MarketFactory {
             &fight.clone(),
             &effective_config,
             &treasury,
+            &effective_config.tier,
         );
 
         let mut market_map: Map<u64, Address> = env
@@ -418,6 +510,9 @@ impl MarketFactory {
             .persistent()
             .get(&ORACLE_WHITELIST)
             .unwrap_or_else(|| Map::new(&env));
+        if oracles.contains_key(oracle.clone()) {
+            return Err(ContractError::OracleAlreadyWhitelisted);
+        }
         oracles.set(oracle, raw_key);
         env.storage().persistent().set(&ORACLE_WHITELIST, &oracles);
         Ok(())
@@ -469,11 +564,46 @@ impl MarketFactory {
         oracles.get(oracle)
     }
 
+    /// Sets the admin timelock in seconds. Only callable by admin.
+    pub fn set_admin_timelock(
+        env: Env,
+        admin: Address,
+        timelock_secs: u64,
+    ) -> Result<(), ContractError> {
+        admin.require_auth();
+        Self::require_admin(&env, &admin)?;
+        let old_timelock: u64 = env.storage().persistent().get(&ADMIN_TIMELOCK)
+            .unwrap_or(DEFAULT_ADMIN_TIMELOCK_SECS);
+        env.storage().persistent().set(&ADMIN_TIMELOCK, &timelock_secs);
+        boxmeout_shared::emit_admin_timelock_updated(&env, old_timelock, timelock_secs);
+        Ok(())
+    }
+
+    /// Gets the current admin timelock in seconds.
+    pub fn get_admin_timelock(env: Env) -> u64 {
+        env.storage()
+            .persistent()
+            .get(&ADMIN_TIMELOCK)
+            .unwrap_or(DEFAULT_ADMIN_TIMELOCK_SECS)
+    }
+
+    /// Returns the pending admin nominee, if one exists.
+    pub fn get_pending_admin(env: Env) -> Option<Address> {
+        env.storage().persistent().get(&PENDING_ADMIN)
+    }
+
+    /// Returns the timestamp when the pending admin transfer can be accepted.
+    pub fn get_pending_admin_unlock(env: Env) -> u64 {
+        env.storage()
+            .persistent()
+            .get(&PENDING_ADMIN_UNLOCK)
+            .unwrap_or(0)
+    }
+
     /// Proposes a new admin address, starting the two-step transfer.
     ///
-    /// The current admin writes the candidate to `PENDING_ADMIN`.  Nothing
-    /// changes until the candidate calls `accept_admin`.  Calling this again
-    /// before acceptance overwrites the previous proposal (re-propose).
+    /// The current admin writes the candidate to `PENDING_ADMIN` with a time-lock.
+    /// Nothing changes until the candidate calls `accept_admin` after the time-lock expires.
     ///
     /// # Errors
     /// - `NotAdmin`: Caller is not the current admin
@@ -485,27 +615,34 @@ impl MarketFactory {
         current_admin.require_auth();
         Self::require_admin(&env, &current_admin)?;
 
-        let expiry = env
-            .ledger()
-            .timestamp()
-            .saturating_add(PENDING_ADMIN_TTL_SECS);
+        let timelock = env
+            .storage()
+            .persistent()
+            .get(&ADMIN_TIMELOCK)
+            .unwrap_or(DEFAULT_ADMIN_TIMELOCK_SECS);
+        let now = env.ledger().timestamp();
+        let unlock_at = now.saturating_add(timelock);
+        let expiry = now.saturating_add(PENDING_ADMIN_TTL_SECS);
+
         env.storage().persistent().set(&PENDING_ADMIN, &new_admin);
+        env.storage().persistent().set(&PENDING_ADMIN_UNLOCK, &unlock_at);
         env.storage()
             .persistent()
             .set(&PENDING_ADMIN_EXPIRY, &expiry);
-        boxmeout_shared::emit_admin_proposed(&env, current_admin, new_admin);
+        boxmeout_shared::emit_admin_proposed(&env, current_admin.clone(), new_admin.clone());
+        boxmeout_shared::emit_admin_transfer_proposed(&env, current_admin, new_admin, unlock_at);
         Ok(())
     }
 
     /// Completes the two-step admin transfer.
     ///
-    /// Must be called by the exact address stored in `PENDING_ADMIN`, before
-    /// `PENDING_ADMIN_EXPIRY` elapses. Clears `PENDING_ADMIN` and promotes the
-    /// caller to `ADMIN`.
+    /// Must be called by the exact address stored in `PENDING_ADMIN`, after
+    /// `PENDING_ADMIN_UNLOCK` and before `PENDING_ADMIN_EXPIRY` elapses.
     ///
     /// # Errors
     /// - `NotAdmin`: No pending proposal exists, or caller is not the pending admin
-    /// - `PendingAdminExpired`: The proposal window has elapsed
+    /// - `AdminTimelockActive`: Time-lock has not yet expired
+    /// - `AdminTransferExpired`: The proposal window has elapsed
     pub fn accept_admin(env: Env, new_admin: Address) -> Result<(), ContractError> {
         new_admin.require_auth();
 
@@ -519,6 +656,15 @@ impl MarketFactory {
             return Err(ContractError::NotAdmin);
         }
 
+        let unlock_at: u64 = env
+            .storage()
+            .persistent()
+            .get(&PENDING_ADMIN_UNLOCK)
+            .unwrap_or(0);
+        if env.ledger().timestamp() < unlock_at {
+            return Err(ContractError::AdminTimelockActive);
+        }
+
         let expiry: u64 = env
             .storage()
             .persistent()
@@ -526,8 +672,9 @@ impl MarketFactory {
             .ok_or(ContractError::NotAdmin)?;
         if env.ledger().timestamp() > expiry {
             env.storage().persistent().remove(&PENDING_ADMIN);
+            env.storage().persistent().remove(&PENDING_ADMIN_UNLOCK);
             env.storage().persistent().remove(&PENDING_ADMIN_EXPIRY);
-            return Err(ContractError::PendingAdminExpired);
+            return Err(ContractError::AdminTransferExpired);
         }
 
         let old_admin: Address = env
@@ -539,9 +686,24 @@ impl MarketFactory {
         // EFFECTS
         env.storage().persistent().set(&ADMIN, &new_admin);
         env.storage().persistent().remove(&PENDING_ADMIN);
+        env.storage().persistent().remove(&PENDING_ADMIN_UNLOCK);
         env.storage().persistent().remove(&PENDING_ADMIN_EXPIRY);
 
-        boxmeout_shared::emit_admin_transferred(&env, old_admin, new_admin);
+        boxmeout_shared::emit_admin_transferred(&env, old_admin.clone(), new_admin.clone());
+        boxmeout_shared::emit_admin_transfer_accepted(&env, old_admin, new_admin);
+        Ok(())
+    }
+
+    /// Cancels a pending admin transfer. Only the current admin may cancel it.
+    pub fn cancel_admin_proposal(env: Env, current_admin: Address) -> Result<(), ContractError> {
+        current_admin.require_auth();
+        Self::require_admin(&env, &current_admin)?;
+        if !env.storage().persistent().has(&PENDING_ADMIN) {
+            return Err(ContractError::NotAdmin);
+        }
+        env.storage().persistent().remove(&PENDING_ADMIN);
+        env.storage().persistent().remove(&PENDING_ADMIN_UNLOCK);
+        env.storage().persistent().remove(&PENDING_ADMIN_EXPIRY);
         Ok(())
     }
 
@@ -570,6 +732,72 @@ impl MarketFactory {
     /// Returns whether the factory is paused.
     pub fn is_paused(env: Env) -> bool {
         env.storage().persistent().get(&PAUSED).unwrap_or(false)
+    }
+
+    /// Pauses an individual market. Only admin can call this.
+    ///
+    /// # Errors
+    /// - `NotAdmin`: Caller is not the admin
+    /// - `MarketNotFound`: Market ID does not exist
+    pub fn pause_market(env: Env, admin: Address, market_id: u64) -> Result<(), ContractError> {
+        admin.require_auth();
+        Self::require_admin(&env, &admin)?;
+        let market_address = Self::get_market_address(env.clone(), market_id)?;
+        MarketClient::new(&env, &market_address).emergency_pause(&env.current_contract_address());
+        boxmeout_shared::emit_market_paused(&env, market_id, admin);
+        Ok(())
+    }
+
+    /// Unpauses an individual market. Only admin can call this.
+    ///
+    /// # Errors
+    /// - `NotAdmin`: Caller is not the admin
+    /// - `MarketNotFound`: Market ID does not exist
+    pub fn unpause_market(env: Env, admin: Address, market_id: u64) -> Result<(), ContractError> {
+        admin.require_auth();
+        Self::require_admin(&env, &admin)?;
+        let market_address = Self::get_market_address(env.clone(), market_id)?;
+        MarketClient::new(&env, &market_address).emergency_unpause(&env.current_contract_address());
+        boxmeout_shared::emit_market_unpaused(&env, market_id, admin);
+        Ok(())
+    }
+
+    /// Returns the current status of a specific market.
+    ///
+    /// # Errors
+    /// - `MarketNotFound`: Market ID does not exist
+    pub fn get_market_status(env: Env, market_id: u64) -> Result<MarketStatus, ContractError> {
+        let market_address = Self::get_market_address(env.clone(), market_id)?;
+        match MarketClient::new(&env, &market_address).try_get_market_status() {
+            Ok(Ok(status)) => Ok(status),
+            _ => Err(ContractError::MarketNotFound),
+        }
+    }
+
+    /// Permissionless refund for an expired, unresolved market.
+    ///
+    /// # Errors
+    /// - `MarketNotFound`: Market ID does not exist
+    /// - `InvalidMarketStatus`: Market is not expired or already resolved
+    pub fn refund_expired(env: Env, market_id: u64) -> Result<(), ContractError> {
+        let market_address = Self::get_market_address(env.clone(), market_id)?;
+        MarketClient::new(&env, &market_address).refund_expired(&market_id);
+        Ok(())
+    }
+
+    /// Cancels a registered market on behalf of the factory and removes it from the open list.
+    pub fn cancel_market(
+        env: Env,
+        admin: Address,
+        market_id: u64,
+        reason: soroban_sdk::String,
+    ) -> Result<(), ContractError> {
+        admin.require_auth();
+        Self::require_admin(&env, &admin)?;
+        let market = Self::get_market_address(env.clone(), market_id)?;
+        MarketClient::new(&env, &market).cancel_market(&env.current_contract_address(), &reason);
+        Self::remove_from_open_list(&env, market_id);
+        Ok(())
     }
 
     /// Returns the registered admin address of the factory.
@@ -624,19 +852,33 @@ impl MarketFactory {
             return Err(ContractError::MarketNotOpen);
         }
 
+        Self::remove_from_open_list(&env, market_id);
+        Ok(())
+    }
+
+    /// Accepts a cancellation notification from the registered market itself.
+    pub fn market_cancelled(env: Env, market_address: Address, market_id: u64) -> Result<(), ContractError> {
+        market_address.require_auth();
+        if Self::get_market_address(env.clone(), market_id)? != market_address {
+            return Err(ContractError::MarketNotFound);
+        }
+        Self::remove_from_open_list(&env, market_id);
+        Ok(())
+    }
+
+    fn remove_from_open_list(env: &Env, market_id: u64) {
         let open: Vec<u64> = env
             .storage()
             .persistent()
             .get(&OPEN_MARKETS)
-            .unwrap_or_else(|| Vec::new(&env));
-        let mut updated: Vec<u64> = Vec::new(&env);
+            .unwrap_or_else(|| Vec::new(env));
+        let mut updated: Vec<u64> = Vec::new(env);
         for id in open.iter() {
             if id != market_id {
                 updated.push_back(id);
             }
         }
         env.storage().persistent().set(&OPEN_MARKETS, &updated);
-        Ok(())
     }
 
     /// Updates the default market configuration.
@@ -650,6 +892,9 @@ impl MarketFactory {
     ) -> Result<(), ContractError> {
         admin.require_auth();
         Self::require_admin(&env, &admin)?;
+        if new_config.max_bet_share_bps == 0 || new_config.max_bet_share_bps > 10_000 {
+            return Err(ContractError::InvalidMarketParameters);
+        }
         env.storage().persistent().set(&DEFAULT_CONFIG, &new_config);
         Ok(())
     }
@@ -743,7 +988,7 @@ mod tests {
     fn setup() -> (Env, MarketFactoryClient<'static>) {
         let env = Env::default();
         env.mock_all_auths();
-        let contract_id = env.register_contract(None, MarketFactory);
+        let contract_id = env.register(MarketFactory, ());
         let client = MarketFactoryClient::new(&env, &contract_id);
         (env, client)
     }
@@ -755,7 +1000,6 @@ mod tests {
             default_fee_bps: 200,
             default_lock_before_secs: 3600,
             default_resolution_window: 86400,
-            tier: 0,
         }
     }
 
@@ -775,10 +1019,13 @@ mod tests {
         MarketConfig {
             min_bet_amount: 1_000_000,
             max_bet: 100_000_000_000,
+            max_bet_share_bps: 2_000,
             fee_bps: 200,
             lock_before_secs: 3600,
             resolution_window: 86400,
             tier: 0,
+            dispute_cooldown_ledgers: 0,
+            dispute_cooldown_secs: 0,
         }
     }
 
@@ -977,7 +1224,7 @@ mod tests {
 // ============================================================
 #[cfg(test)]
 mod scheduled_at_validation_tests {
-    use crate::{MarketFactory, MarketFactoryClient};
+    use crate::{MarketFactory, MarketFactoryClient, MIN_MARKET_DURATION};
     use boxmeout_shared::errors::ContractError;
     use boxmeout_shared::types::{FactoryConfig, FightDetails, MarketConfig};
     use soroban_sdk::{testutils::Address as _, Address, BytesN, Env, String};
@@ -985,7 +1232,7 @@ mod scheduled_at_validation_tests {
     fn setup() -> (Env, MarketFactoryClient<'static>) {
         let env = Env::default();
         env.mock_all_auths();
-        let contract_id = env.register_contract(None, MarketFactory);
+        let contract_id = env.register(MarketFactory, ());
         let client = MarketFactoryClient::new(&env, &contract_id);
         (env, client)
     }
@@ -995,8 +1242,8 @@ mod scheduled_at_validation_tests {
             default_min_bet: 1_000_000,
             default_max_bet: 100_000_000_000,
             default_fee_bps: 200,
-            default_lock_before_secs: 3600,
-            default_resolution_window: 86400,
+            default_lock_before_secs: 3_600,
+            default_resolution_window: 86_400,
         }
     }
 
@@ -1004,9 +1251,13 @@ mod scheduled_at_validation_tests {
         MarketConfig {
             min_bet_amount: 1_000_000,
             max_bet: 100_000_000_000,
+            max_bet_share_bps: 2_000,
             fee_bps: 200,
-            lock_before_secs: 3600,
-            resolution_window: 86400,
+            lock_before_secs: 3_600,
+            resolution_window: 86_400,
+            tier: 0,
+            dispute_cooldown_ledgers: 0,
+            dispute_cooldown_secs: 0,
         }
     }
 
@@ -1036,27 +1287,9 @@ mod scheduled_at_validation_tests {
         }
     }
 
-    /// Future timestamp → does NOT fail with InvalidTimeRange
-    #[test]
-    fn test_future_timestamp_does_not_reject() {
-        let (env, client) = setup();
-        init_factory(&env, &client);
+    // ── InvalidTimeRange boundary (fight is in the past / present) ──────────
 
-        let future_ts = env.ledger().timestamp() + 86400;
-        let fight = fight_with_timestamp(&env, future_ts);
-        let caller = Address::generate(&env);
-        let result = client.try_create_market(&caller, &fight, &sample_market_config(), &None);
-        // It will fail (WASM hash not set), but NOT with InvalidTimeRange
-        assert!(result.is_err());
-        let err = result.unwrap_err().unwrap();
-        assert_ne!(
-            err,
-            ContractError::InvalidTimeRange,
-            "Future timestamp must not be rejected with InvalidTimeRange"
-        );
-    }
-
-    /// Timestamp exactly equal to current ledger timestamp → rejected
+    /// Timestamp exactly equal to current ledger timestamp → rejected with InvalidTimeRange
     #[test]
     fn test_equal_timestamp_rejected() {
         let (env, client) = setup();
@@ -1071,11 +1304,11 @@ mod scheduled_at_validation_tests {
         assert_eq!(
             err,
             ContractError::InvalidTimeRange,
-            "Timestamp equal to current ledger time must be rejected"
+            "Timestamp equal to current ledger time must be rejected with InvalidTimeRange"
         );
     }
 
-    /// Past timestamp → rejected
+    /// Past timestamp → rejected with InvalidTimeRange
     #[test]
     fn test_past_timestamp_rejected() {
         let (env, client) = setup();
@@ -1090,11 +1323,11 @@ mod scheduled_at_validation_tests {
         assert_eq!(
             err,
             ContractError::InvalidTimeRange,
-            "Past timestamp must be rejected"
+            "Past timestamp must be rejected with InvalidTimeRange"
         );
     }
 
-    /// Boundary: 1 second before current → rejected
+    /// Boundary: 1 second before current → rejected with InvalidTimeRange
     #[test]
     fn test_one_second_before_rejected() {
         let (env, client) = setup();
@@ -1109,49 +1342,11 @@ mod scheduled_at_validation_tests {
         assert_eq!(
             err,
             ContractError::InvalidTimeRange,
-            "One second before current time must be rejected"
+            "One second before current time must be rejected with InvalidTimeRange"
         );
     }
 
-    /// Boundary: 1 second after current → does NOT fail with InvalidTimeRange
-    #[test]
-    fn test_one_second_after_does_not_reject() {
-        let (env, client) = setup();
-        init_factory(&env, &client);
-
-        let ts = env.ledger().timestamp() + 1;
-        let fight = fight_with_timestamp(&env, ts);
-        let caller = Address::generate(&env);
-        let result = client.try_create_market(&caller, &fight, &sample_market_config(), &None);
-        assert!(result.is_err());
-        let err = result.unwrap_err().unwrap();
-        assert_ne!(
-            err,
-            ContractError::InvalidTimeRange,
-            "One second after current time must not be rejected with InvalidTimeRange"
-        );
-    }
-
-    /// Large future timestamp → does NOT fail with InvalidTimeRange
-    #[test]
-    fn test_large_future_timestamp_does_not_reject() {
-        let (env, client) = setup();
-        init_factory(&env, &client);
-
-        let future_ts = env.ledger().timestamp() + 365 * 86400;
-        let fight = fight_with_timestamp(&env, future_ts);
-        let caller = Address::generate(&env);
-        let result = client.try_create_market(&caller, &fight, &sample_market_config(), &None);
-        assert!(result.is_err());
-        let err = result.unwrap_err().unwrap();
-        assert_ne!(
-            err,
-            ContractError::InvalidTimeRange,
-            "Large future timestamp must not be rejected with InvalidTimeRange"
-        );
-    }
-
-    /// Zero timestamp → rejected
+    /// Zero timestamp → rejected with InvalidTimeRange
     #[test]
     fn test_zero_timestamp_rejected() {
         let (env, client) = setup();
@@ -1165,7 +1360,108 @@ mod scheduled_at_validation_tests {
         assert_eq!(
             err,
             ContractError::InvalidTimeRange,
-            "Zero timestamp must be rejected"
+            "Zero timestamp must be rejected with InvalidTimeRange"
+        );
+    }
+
+    // ── InvalidFightDate boundary (fight is in the future but within MIN_MARKET_DURATION) ──
+
+    /// 1 second in the future is within MIN_MARKET_DURATION → rejected with InvalidFightDate
+    #[test]
+    fn test_one_second_after_rejected_with_invalid_fight_date() {
+        let (env, client) = setup();
+        init_factory(&env, &client);
+
+        let ts = env.ledger().timestamp() + 1;
+        let fight = fight_with_timestamp(&env, ts);
+        let caller = Address::generate(&env);
+        let result = client.try_create_market(&caller, &fight, &sample_market_config(), &None);
+        assert!(result.is_err());
+        let err = result.unwrap_err().unwrap();
+        assert_eq!(
+            err,
+            ContractError::InvalidFightDate,
+            "Timestamp 1 second ahead must be rejected with InvalidFightDate (within MIN_MARKET_DURATION)"
+        );
+    }
+
+    /// Exactly at MIN_MARKET_DURATION boundary (== not >) → still rejected with InvalidFightDate
+    #[test]
+    fn test_exactly_at_min_duration_boundary_rejected() {
+        let (env, client) = setup();
+        init_factory(&env, &client);
+
+        // scheduled_at == now + MIN_MARKET_DURATION fails the strict > check
+        let ts = env.ledger().timestamp() + MIN_MARKET_DURATION;
+        let fight = fight_with_timestamp(&env, ts);
+        let caller = Address::generate(&env);
+        let result = client.try_create_market(&caller, &fight, &sample_market_config(), &None);
+        assert!(result.is_err());
+        let err = result.unwrap_err().unwrap();
+        assert_eq!(
+            err,
+            ContractError::InvalidFightDate,
+            "scheduled_at == now + MIN_MARKET_DURATION must be rejected (boundary is exclusive)"
+        );
+    }
+
+    /// One second beyond MIN_MARKET_DURATION → passes validation, fails only on WasmHashNotSet
+    #[test]
+    fn test_one_second_beyond_min_duration_passes_validation() {
+        let (env, client) = setup();
+        init_factory(&env, &client);
+
+        let ts = env.ledger().timestamp() + MIN_MARKET_DURATION + 1;
+        let fight = fight_with_timestamp(&env, ts);
+        let caller = Address::generate(&env);
+        let result = client.try_create_market(&caller, &fight, &sample_market_config(), &None);
+        // Validation passes; only WasmHashNotSet blocks creation at this point
+        assert!(result.is_err());
+        let err = result.unwrap_err().unwrap();
+        assert_eq!(
+            err,
+            ContractError::WasmHashNotSet,
+            "scheduled_at one second beyond MIN_MARKET_DURATION must only fail on WasmHashNotSet"
+        );
+    }
+
+    // ── Well-within-future range (sanity checks) ────────────────────────────
+
+    /// Future timestamp (24 h) → passes validation, fails only on WasmHashNotSet
+    #[test]
+    fn test_future_timestamp_passes_validation() {
+        let (env, client) = setup();
+        init_factory(&env, &client);
+
+        let future_ts = env.ledger().timestamp() + 86_400; // 24 hours
+        let fight = fight_with_timestamp(&env, future_ts);
+        let caller = Address::generate(&env);
+        let result = client.try_create_market(&caller, &fight, &sample_market_config(), &None);
+        assert!(result.is_err());
+        let err = result.unwrap_err().unwrap();
+        assert_eq!(
+            err,
+            ContractError::WasmHashNotSet,
+            "Future timestamp (24 h) must pass date validation and fail only on WasmHashNotSet"
+        );
+    }
+
+    /// Large future timestamp (1 year) → passes validation, fails only on WasmHashNotSet
+    #[test]
+    fn test_large_future_timestamp_passes_validation() {
+        let (env, client) = setup();
+        init_factory(&env, &client);
+
+        let future_ts = env.ledger().timestamp() + 365 * 86_400;
+        let fight = fight_with_timestamp(&env, future_ts);
+        let caller = Address::generate(&env);
+        let result = client.try_create_market(&caller, &fight, &sample_market_config(), &None);
+        assert!(result.is_err());
+        let err = result.unwrap_err().unwrap();
+        assert_eq!(
+            err,
+            ContractError::WasmHashNotSet,
+            "Large future timestamp (1 year) must pass date validation and fail only on WasmHashNotSet"
         );
     }
 }
@@ -1182,21 +1478,12 @@ mod open_markets_cleanup_tests {
     fn setup() -> (Env, MarketFactoryClient<'static>, Address) {
         let env = Env::default();
         env.mock_all_auths();
-        let contract_id = env.register_contract(None, MarketFactory);
+        let contract_id = env.register(MarketFactory, ());
         let client = MarketFactoryClient::new(&env, &contract_id);
         let admin = Address::generate(&env);
         let treasury = Address::generate(&env);
         let oracle = Address::generate(&env);
         let oracle_raw_key: BytesN<32> = BytesN::from_array(&env, &[1u8; 32]);
-        client.initialize(&admin, &treasury, &oracle, &oracle_raw_key, &FactoryConfig {
-            default_min_bet: 1_000_000,
-            default_max_bet: 100_000_000_000,
-            default_fee_bps: 200,
-            default_lock_before_secs: 3_600,
-            default_resolution_window: 86_400,
-            tier: 0,
-        });
-
         client.initialize(
             &admin,
             &treasury,
@@ -1255,34 +1542,41 @@ mod open_markets_cleanup_tests {
 mod admin_transfer_tests {
     use crate::{MarketFactory, MarketFactoryClient};
     use boxmeout_shared::types::FactoryConfig;
-    use soroban_sdk::{testutils::Address as _, Address, BytesN, Env};
+    use soroban_sdk::{testutils::Address as _, testutils::Ledger, Address, BytesN, Env};
 
     fn setup() -> (Env, MarketFactoryClient<'static>, Address) {
         let env = Env::default();
         env.mock_all_auths();
-        let contract_id = env.register_contract(None, MarketFactory);
+        let contract_id = env.register(MarketFactory, ());
         let client = MarketFactoryClient::new(&env, &contract_id);
         let admin = Address::generate(&env);
         let treasury = Address::generate(&env);
         let oracle = Address::generate(&env);
-        let oracle_raw_key: BytesN<32> = BytesN::from_array(&env, &[1u8; 32]);
-        client.initialize(
-            &admin,
-            &treasury,
-            &oracle,
-            &oracle_raw_key,
-            &FactoryConfig {
-                default_min_bet: 1_000_000,
-                default_max_bet: 100_000_000_000,
-                default_fee_bps: 200,
-                default_lock_before_secs: 3_600,
-                default_resolution_window: 86_400,
-            },
-        );
+        let oracle_raw_key = soroban_sdk::BytesN::from_array(&env, &[0u8; 32]);
+        client.initialize(&admin, &treasury, &oracle, &oracle_raw_key, &FactoryConfig {
+            default_min_bet: 1_000_000,
+            default_max_bet: 100_000_000_000,
+            default_fee_bps: 200,
+            default_lock_before_secs: 3_600,
+            default_resolution_window: 86_400,
+        });
         (env, client, admin)
     }
 
-    /// Happy path: propose → accept promotes the new admin and clears PENDING_ADMIN.
+    fn set_time(env: &Env, ts: u64) {
+        env.ledger().set(soroban_sdk::testutils::LedgerInfo {
+            timestamp: ts,
+            protocol_version: 22,
+            sequence_number: 100,
+            network_id: Default::default(),
+            base_reserve: 1,
+            min_temp_entry_ttl: 16,
+            min_persistent_entry_ttl: 4096,
+            max_entry_ttl: 6_311_520,
+        });
+    }
+
+    /// Happy path: propose → wait timelock → accept promotes the new admin and clears PENDING_ADMIN.
     #[test]
     fn test_propose_then_accept_transfers_admin() {
         let (env, client, admin) = setup();
@@ -1290,6 +1584,16 @@ mod admin_transfer_tests {
 
         // Step 1: current admin proposes
         client.propose_admin(&admin, &new_admin);
+
+        // Early accept before timelock fails
+        let early_res = client.try_accept_admin(&new_admin);
+        assert_eq!(
+            early_res.unwrap_err(),
+            Ok(boxmeout_shared::errors::ContractError::AdminTimelockActive)
+        );
+
+        // Advance ledger past 24h timelock
+        set_time(&env, 86_401);
 
         // Step 2: nominee accepts
         client.accept_admin(&new_admin);
@@ -1309,6 +1613,59 @@ mod admin_transfer_tests {
         );
     }
 
+    /// Tests that early acceptance before 24h time-lock is rejected.
+    #[test]
+    fn test_early_acceptance_rejected_by_timelock() {
+        let (env, client, admin) = setup();
+        let new_admin = Address::generate(&env);
+
+        client.propose_admin(&admin, &new_admin);
+
+        // Immediately try to accept — must be rejected
+        let early = client.try_accept_admin(&new_admin);
+        assert_eq!(
+            early.unwrap_err(),
+            Ok(boxmeout_shared::errors::ContractError::AdminTimelockActive)
+        );
+
+        // Advance to 86,399 seconds (1 second before 24h)
+        set_time(&env, 86_399);
+        let still_early = client.try_accept_admin(&new_admin);
+        assert_eq!(
+            still_early.unwrap_err(),
+            Ok(boxmeout_shared::errors::ContractError::AdminTimelockActive)
+        );
+
+        // Advance to exactly 86,400 seconds — must succeed
+        set_time(&env, 86_400);
+        let ok = client.try_accept_admin(&new_admin);
+        assert!(ok.is_ok());
+        assert_eq!(client.get_admin(), new_admin);
+    }
+
+    /// Tests deploy-time configurable timelock
+    #[test]
+    fn test_configurable_admin_timelock() {
+        let (env, client, admin) = setup();
+        let new_admin = Address::generate(&env);
+
+        // Configure timelock to 3600 seconds (1 hour)
+        client.set_admin_timelock(&admin, &3600);
+        assert_eq!(client.get_admin_timelock(), 3600);
+
+        client.propose_admin(&admin, &new_admin);
+
+        set_time(&env, 3599);
+        let early = client.try_accept_admin(&new_admin);
+        assert_eq!(
+            early.unwrap_err(),
+            Ok(boxmeout_shared::errors::ContractError::AdminTimelockActive)
+        );
+
+        set_time(&env, 3600);
+        assert!(client.try_accept_admin(&new_admin).is_ok());
+    }
+
     /// Wrong caller: a third party cannot accept a pending proposal.
     #[test]
     fn test_wrong_caller_cannot_accept_admin() {
@@ -1317,6 +1674,7 @@ mod admin_transfer_tests {
         let impostor = Address::generate(&env);
 
         client.propose_admin(&admin, &new_admin);
+        set_time(&env, 86_401);
 
         let result = client.try_accept_admin(&impostor);
         assert!(
@@ -1365,6 +1723,8 @@ mod admin_transfer_tests {
         // Re-propose with a different address before first nominee accepts
         client.propose_admin(&admin, &second_nominee);
 
+        set_time(&env, 86_401);
+
         // First nominee can no longer accept — the slot was overwritten
         let result_first = client.try_accept_admin(&first_nominee);
         assert!(
@@ -1388,6 +1748,7 @@ mod admin_transfer_tests {
         let new_admin = Address::generate(&env);
 
         client.propose_admin(&admin, &new_admin);
+        set_time(&env, 86_401);
         client.accept_admin(&new_admin);
 
         // A second accept call must fail because PENDING_ADMIN was cleared
@@ -1396,6 +1757,29 @@ mod admin_transfer_tests {
             result.is_err(),
             "Second accept must fail after PENDING_ADMIN is cleared"
         );
+    }
+
+    #[test]
+    fn test_expired_admin_transfer_is_rejected() {
+        let (env, client, admin) = setup();
+        let nominee = Address::generate(&env);
+        client.propose_admin(&admin, &nominee);
+        set_time(&env, 604_801);
+        assert_eq!(
+            client.try_accept_admin(&nominee).unwrap_err(),
+            Ok(boxmeout_shared::errors::ContractError::AdminTransferExpired)
+        );
+        assert_eq!(client.get_admin(), admin);
+    }
+
+    #[test]
+    fn test_admin_can_cancel_pending_transfer() {
+        let (env, client, admin) = setup();
+        let nominee = Address::generate(&env);
+        client.propose_admin(&admin, &nominee);
+        client.cancel_admin_proposal(&admin);
+        assert!(client.get_pending_admin().is_none());
+        assert!(client.try_accept_admin(&nominee).is_err());
     }
 }
 
@@ -1415,13 +1799,13 @@ mod task12_factory_market_integrity_tests {
         errors::ContractError,
         types::{FactoryConfig, FightDetails, MarketConfig},
     };
-    use crate::{MarketFactory, MarketFactoryClient};
+    use crate::{MarketFactory, MarketFactoryClient, ADMIN, MARKET_COUNT, ORACLE_WHITELIST};
 
     fn setup_factory(env: &Env) -> (MarketFactoryClient<'static>, Address, Address, Address) {
         env.mock_all_auths();
         env.ledger().set(LedgerInfo {
             timestamp: 50_000,
-            protocol_version: 20,
+            protocol_version: 22,
             sequence_number: 500,
             network_id: Default::default(),
             base_reserve: 1,
@@ -1430,7 +1814,7 @@ mod task12_factory_market_integrity_tests {
             max_entry_ttl: 6_311_520,
         });
 
-        let contract_id = env.register_contract(None, MarketFactory);
+        let contract_id = env.register(MarketFactory, ());
         let client = MarketFactoryClient::new(env, &contract_id);
         let admin = Address::generate(env);
         let treasury = Address::generate(env);
@@ -1451,6 +1835,13 @@ mod task12_factory_market_integrity_tests {
             },
         );
 
+        env.as_contract(&contract_id, || {
+            env.storage().instance().extend_ttl(100_000, 100_000);
+            env.storage().persistent().extend_ttl(&ADMIN, 100_000, 100_000);
+            env.storage().persistent().extend_ttl(&MARKET_COUNT, 100_000, 100_000);
+            env.storage().persistent().extend_ttl(&ORACLE_WHITELIST, 100_000, 100_000);
+        });
+
         (client, admin, treasury, oracle)
     }
 
@@ -1463,7 +1854,7 @@ mod task12_factory_market_integrity_tests {
         // Advance ledger 50,000 sequences
         env.ledger().set(LedgerInfo {
             timestamp: 50_000 + 86_400 * 14,
-            protocol_version: 20,
+            protocol_version: 22,
             sequence_number: 50_500,
             network_id: Default::default(),
             base_reserve: 1,
@@ -1534,9 +1925,13 @@ mod task12_factory_market_integrity_tests {
         let valid_config = MarketConfig {
             min_bet_amount: 1_000_000,
             max_bet: 100_000_000_000,
+            max_bet_share_bps: 2_000,
             fee_bps: 200,
             lock_before_secs: 3_600,
             resolution_window: 86_400,
+            tier: 0,
+            dispute_cooldown_ledgers: 0,
+            dispute_cooldown_secs: 0,
         };
 
         // 1. Fight scheduled in the past
@@ -1573,7 +1968,7 @@ mod task12_factory_market_integrity_tests {
         // Add second oracle
         client.add_oracle(&admin, &oracle2, &key2);
         assert_eq!(client.get_oracles().len(), 2);
-        assert_eq!(client.get_oracle_key(&oracle2), Some(key2));
+        assert_eq!(client.get_oracle_key(&oracle2), Some(key2.clone()));
 
         // Adding duplicate oracle fails
         let err_dup = client.try_add_oracle(&admin, &oracle2, &key2);
@@ -1583,5 +1978,276 @@ mod task12_factory_market_integrity_tests {
         client.remove_oracle(&admin, &oracle2);
         assert_eq!(client.get_oracles().len(), 1);
         assert_eq!(client.get_oracle_key(&oracle2), None);
+    }
+
+    // ── 5. Duplicate Fighter Names Validation (Issue #639 / #13) ──
+    #[test]
+    fn test_duplicate_fighter_names_validation() {
+        let env = Env::default();
+        let (client, _admin, _treasury, _oracle) = setup_factory(&env);
+        let caller = Address::generate(&env);
+
+        let mut fight = FightDetails {
+            match_id: soroban_sdk::String::from_str(&env, "DUPE-MATCH"),
+            fighter_a: soroban_sdk::String::from_str(&env, "Ali"),
+            fighter_b: soroban_sdk::String::from_str(&env, "Ali"),
+            weight_class: soroban_sdk::String::from_str(&env, "Heavyweight"),
+            scheduled_at: 100_000,
+            venue: soroban_sdk::String::from_str(&env, "MGM"),
+            title_fight: true,
+        };
+
+        let config = MarketConfig {
+            min_bet_amount: 1_000_000,
+            max_bet_share_bps: 10_000,
+            max_bet: 100_000_000_000,
+            fee_bps: 200,
+            lock_before_secs: 3_600,
+            resolution_window: 86_400,
+            tier: 0,
+            dispute_cooldown_ledgers: 0,
+            dispute_cooldown_secs: 0,
+        };
+
+        // 1. Same exact name -> DuplicateFighterName
+        let err_same = client.try_create_market(&caller, &fight, &config, &None);
+        assert_eq!(err_same.unwrap_err(), Ok(ContractError::DuplicateFighterName));
+
+        // 2. Same name, different case -> DuplicateFighterName
+        fight.fighter_b = soroban_sdk::String::from_str(&env, "ALI");
+        let err_case1 = client.try_create_market(&caller, &fight, &config, &None);
+        assert_eq!(err_case1.unwrap_err(), Ok(ContractError::DuplicateFighterName));
+
+        fight.fighter_a = soroban_sdk::String::from_str(&env, "Mike Tyson");
+        fight.fighter_b = soroban_sdk::String::from_str(&env, "mike tyson");
+        let err_case2 = client.try_create_market(&caller, &fight, &config, &None);
+        assert_eq!(err_case2.unwrap_err(), Ok(ContractError::DuplicateFighterName));
+
+        // 3. Different names -> passes duplicate check (fails on WasmHashNotSet because WASM is not loaded)
+        fight.fighter_b = soroban_sdk::String::from_str(&env, "Evander Holyfield");
+        let err_diff = client.try_create_market(&caller, &fight, &config, &None);
+        assert_ne!(err_diff.unwrap_err(), Ok(ContractError::DuplicateFighterName));
+    }
+
+    // ── 6. Admin Pause Individual Market Controls (Issue #649 / #23) ──
+    #[test]
+    fn test_factory_market_pause_controls() {
+        let env = Env::default();
+        let (client, admin, _treasury, _oracle) = setup_factory(&env);
+        let non_admin = Address::generate(&env);
+
+        // Non-admin cannot pause market
+        let err_pause_non_admin = client.try_pause_market(&non_admin, &1u64);
+        assert_eq!(err_pause_non_admin.unwrap_err(), Ok(ContractError::NotAdmin));
+
+        // Non-admin cannot unpause market
+        let err_unpause_non_admin = client.try_unpause_market(&non_admin, &1u64);
+        assert_eq!(err_unpause_non_admin.unwrap_err(), Ok(ContractError::NotAdmin));
+
+        // Admin pausing nonexistent market returns MarketNotFound
+        let err_not_found = client.try_pause_market(&admin, &999u64);
+        assert_eq!(err_not_found.unwrap_err(), Ok(ContractError::MarketNotFound));
+
+        // Admin unpausing nonexistent market returns MarketNotFound
+        let err_unpause_not_found = client.try_unpause_market(&admin, &999u64);
+        assert_eq!(err_unpause_not_found.unwrap_err(), Ok(ContractError::MarketNotFound));
+
+        // Querying status of nonexistent market returns MarketNotFound
+        let err_status = client.try_get_market_status(&999u64);
+        assert_eq!(err_status.unwrap_err(), Ok(ContractError::MarketNotFound));
+
+        // Refund expired on nonexistent market returns MarketNotFound
+        let err_refund = client.try_refund_expired(&999u64);
+        assert_eq!(err_refund.unwrap_err(), Ok(ContractError::MarketNotFound));
+    }
+
+    #[test]
+    fn governance_events_include_timelock_and_transfer_payloads() {
+        use soroban_sdk::{testutils::{Events, LedgerInfo}, Symbol, TryFromVal};
+        let env = Env::default();
+        let (client, admin, _treasury, _oracle) = setup_factory(&env);
+        let old_timelock = client.get_admin_timelock();
+        client.set_admin_timelock(&admin, &3_600);
+        let event = env.events().all().last().unwrap();
+        let topic: Symbol = TryFromVal::try_from_val(&env, &event.1.get(0).unwrap()).unwrap();
+        assert_eq!(topic, Symbol::new(&env, "admin_timelock_updated"));
+        let payload: (u64, u64) = TryFromVal::try_from_val(&env, &event.2).unwrap();
+        assert_eq!(payload, (old_timelock, 3_600));
+
+        let nominee = Address::generate(&env);
+        client.propose_admin(&admin, &nominee);
+        let event = env.events().all().last().unwrap();
+        let topic: Symbol = TryFromVal::try_from_val(&env, &event.1.get(0).unwrap()).unwrap();
+        assert_eq!(topic, Symbol::new(&env, "admin_transfer_proposed"));
+        let payload: (Address, Address, u64) = TryFromVal::try_from_val(&env, &event.2).unwrap();
+        assert_eq!(payload, (admin.clone(), nominee.clone(), 53_600));
+
+        env.ledger().set(LedgerInfo {
+            timestamp: 53_600,
+            protocol_version: 22,
+            sequence_number: 100,
+            network_id: Default::default(),
+            base_reserve: 1,
+            min_temp_entry_ttl: 16,
+            min_persistent_entry_ttl: 4096,
+            max_entry_ttl: 6_311_520,
+        });
+        client.accept_admin(&nominee);
+        let event = env.events().all().last().unwrap();
+        let topic: Symbol = TryFromVal::try_from_val(&env, &event.1.get(0).unwrap()).unwrap();
+        assert_eq!(topic, Symbol::new(&env, "admin_transfer_accepted"));
+        let payload: (Address, Address) = TryFromVal::try_from_val(&env, &event.2).unwrap();
+        assert_eq!(payload, (admin, nominee));
+    }
+}
+
+// ============================================================
+// ISSUE #855: Whitespace-trimmed fighter-name duplicate detection
+// ============================================================
+#[cfg(test)]
+mod fighter_name_whitespace_tests {
+    use crate::{MarketFactory, MarketFactoryClient};
+    use boxmeout_shared::errors::ContractError;
+    use boxmeout_shared::types::{FactoryConfig, FightDetails, MarketConfig};
+    use soroban_sdk::{testutils::Address as _, Address, BytesN, Env, String};
+
+    fn setup() -> (Env, MarketFactoryClient<'static>) {
+        let env = Env::default();
+        env.mock_all_auths();
+        let id = env.register(MarketFactory, ());
+        let client = MarketFactoryClient::new(&env, &id);
+        (env, client)
+    }
+
+    fn init_factory(env: &Env, client: &MarketFactoryClient) {
+        let admin = Address::generate(env);
+        let treasury = Address::generate(env);
+        let oracle = Address::generate(env);
+        let key: BytesN<32> = BytesN::from_array(env, &[1u8; 32]);
+        client.initialize(
+            &admin,
+            &treasury,
+            &oracle,
+            &key,
+            &FactoryConfig {
+                default_min_bet: 1_000_000,
+                default_max_bet: 100_000_000_000,
+                default_fee_bps: 200,
+                default_lock_before_secs: 3_600,
+                default_resolution_window: 86_400,
+            },
+        );
+    }
+
+    fn base_fight(env: &Env, a: &str, b: &str) -> FightDetails {
+        FightDetails {
+            match_id: String::from_str(env, "MATCH-WSP"),
+            fighter_a: String::from_str(env, a),
+            fighter_b: String::from_str(env, b),
+            weight_class: String::from_str(env, "Heavyweight"),
+            scheduled_at: env.ledger().timestamp() + 86_400 + 7_200,
+            venue: String::from_str(env, "Arena"),
+            title_fight: false,
+        }
+    }
+
+    fn sample_config() -> MarketConfig {
+        MarketConfig {
+            min_bet_amount: 1_000_000,
+            max_bet: 100_000_000_000,
+            max_bet_share_bps: 2_000,
+            fee_bps: 200,
+            lock_before_secs: 3_600,
+            resolution_window: 86_400,
+            tier: 0,
+            dispute_cooldown_ledgers: 0,
+            dispute_cooldown_secs: 0,
+        }
+    }
+
+    /// " Fury" vs "Fury" — leading space bypass → must be caught as duplicate.
+    #[test]
+    fn test_leading_whitespace_duplicate_rejected() {
+        let (env, client) = setup();
+        init_factory(&env, &client);
+
+        let fight = base_fight(&env, " Fury", "Fury");
+        let caller = Address::generate(&env);
+        let result = client.try_create_market(&caller, &fight, &sample_config(), &None);
+        assert!(result.is_err(), "' Fury' vs 'Fury' must be caught as a duplicate");
+        assert_eq!(
+            result.unwrap_err(),
+            Ok(ContractError::DuplicateFighterName)
+        );
+    }
+
+    /// "Fury " vs "Fury" — trailing space bypass → must be caught as duplicate.
+    #[test]
+    fn test_trailing_whitespace_duplicate_rejected() {
+        let (env, client) = setup();
+        init_factory(&env, &client);
+
+        let fight = base_fight(&env, "Fury ", "Fury");
+        let caller = Address::generate(&env);
+        let result = client.try_create_market(&caller, &fight, &sample_config(), &None);
+        assert!(result.is_err(), "'Fury ' vs 'Fury' must be caught as a duplicate");
+        assert_eq!(
+            result.unwrap_err(),
+            Ok(ContractError::DuplicateFighterName)
+        );
+    }
+
+    /// " Fury " vs " fury " — both padded, case-insensitive duplicate.
+    #[test]
+    fn test_both_padded_case_insensitive_duplicate_rejected() {
+        let (env, client) = setup();
+        init_factory(&env, &client);
+
+        let fight = base_fight(&env, " Fury ", " fury ");
+        let caller = Address::generate(&env);
+        let result = client.try_create_market(&caller, &fight, &sample_config(), &None);
+        assert!(result.is_err(), "padded case-insensitive names must be caught as duplicates");
+        assert_eq!(
+            result.unwrap_err(),
+            Ok(ContractError::DuplicateFighterName)
+        );
+    }
+
+    /// "Ali" vs "Frazier" — distinct names (no whitespace issue) must pass.
+    #[test]
+    fn test_distinct_fighter_names_accepted() {
+        let (env, client) = setup();
+        init_factory(&env, &client);
+
+        let fight = base_fight(&env, "Ali", "Frazier");
+        let caller = Address::generate(&env);
+        // Will fail at WasmHashNotSet, not at name validation — that's fine.
+        let result = client.try_create_market(&caller, &fight, &sample_config(), &None);
+        // Must NOT fail with DuplicateFighterName.
+        if let Err(ref e) = result {
+            assert_ne!(
+                *e,
+                Ok(ContractError::DuplicateFighterName),
+                "Distinct names must not be flagged as duplicates"
+            );
+        }
+    }
+
+    /// " Ali " vs " Frazier " — distinct names with padding must pass name check.
+    #[test]
+    fn test_distinct_padded_names_not_flagged_as_duplicate() {
+        let (env, client) = setup();
+        init_factory(&env, &client);
+
+        let fight = base_fight(&env, " Ali ", " Frazier ");
+        let caller = Address::generate(&env);
+        let result = client.try_create_market(&caller, &fight, &sample_config(), &None);
+        if let Err(ref e) = result {
+            assert_ne!(
+                *e,
+                Ok(ContractError::DuplicateFighterName),
+                "Distinct padded names must not be flagged as duplicates"
+            );
+        }
     }
 }

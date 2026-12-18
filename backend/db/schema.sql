@@ -9,6 +9,7 @@ CREATE TABLE IF NOT EXISTS markets (
   title_fight      BOOLEAN     NOT NULL DEFAULT FALSE,
   venue            TEXT        NOT NULL DEFAULT '',
   scheduled_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  lock_before_secs INTEGER     NOT NULL DEFAULT 3600,
   status           TEXT        NOT NULL DEFAULT 'open',
   outcome          TEXT,
   pool_a           NUMERIC     NOT NULL DEFAULT 0,
@@ -30,6 +31,7 @@ CREATE TABLE IF NOT EXISTS bets (
   side             TEXT        NOT NULL,
   amount           NUMERIC     NOT NULL,
   amount_xlm       NUMERIC     NOT NULL DEFAULT 0,
+  odds_snapshot    JSONB,
   placed_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   claimed          BOOLEAN     NOT NULL DEFAULT FALSE,
   claimed_at       TIMESTAMPTZ,
@@ -70,6 +72,14 @@ CREATE TABLE IF NOT EXISTS indexer_ledger_ranges (
   UNIQUE (start_ledger, end_ledger)
 );
 CREATE INDEX IF NOT EXISTS indexer_ledger_ranges_start_idx ON indexer_ledger_ranges (start_ledger);
+
+CREATE TABLE IF NOT EXISTS registered_oracles (
+  oracle_address   TEXT        PRIMARY KEY,
+  public_key       TEXT        NOT NULL,
+  active           BOOLEAN     NOT NULL DEFAULT TRUE,
+  created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS registered_oracles_active_idx ON registered_oracles (active);
 
 CREATE TABLE IF NOT EXISTS oracle_reports (
   id               SERIAL PRIMARY KEY,
@@ -169,3 +179,32 @@ CREATE TABLE IF NOT EXISTS user_notifications (
   read        BOOLEAN     NOT NULL DEFAULT FALSE,
   created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+CREATE TABLE IF NOT EXISTS webhook_subscriptions (
+  id          TEXT        PRIMARY KEY,
+  user_id     TEXT,
+  url         TEXT        NOT NULL,
+  secret      TEXT        NOT NULL,
+  topics      TEXT[]      NOT NULL,
+  description TEXT,
+  status      TEXT        NOT NULL DEFAULT 'active',
+  created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS webhook_subscriptions_user_id_idx ON webhook_subscriptions (user_id);
+CREATE INDEX IF NOT EXISTS webhook_subscriptions_status_idx ON webhook_subscriptions (status);
+
+CREATE TABLE IF NOT EXISTS webhook_deliveries (
+  id                         BIGSERIAL   PRIMARY KEY,
+  webhook_id                 TEXT        NOT NULL,
+  target_url                 TEXT        NOT NULL,
+  signing_secret             TEXT        NOT NULL,
+  event_type                 TEXT        NOT NULL,
+  payload                    JSONB       NOT NULL DEFAULT '{}',
+  status                     TEXT        NOT NULL DEFAULT 'pending',
+  attempts                   INTEGER     NOT NULL DEFAULT 0,
+  last_error                 TEXT,
+  created_at                 TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  delivered_at               TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS webhook_deliveries_webhook_id_idx ON webhook_deliveries (webhook_id);
+CREATE INDEX IF NOT EXISTS webhook_deliveries_status_idx ON webhook_deliveries (status);

@@ -1,5 +1,6 @@
 import { pool } from '../config/db';
 import { cacheDeletePattern } from '../services/cache.service';
+import { enqueueWebhookEvent } from '../services/webhookDelivery.service';
 
 export interface RawStellarEvent {
   contract_address: string;
@@ -110,11 +111,12 @@ export class StellarEventProcessor implements EventProcessor {
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
-      await client.query(
+      const insertedBet = await client.query(
         `INSERT INTO bets
            (market_id, bettor_address, side, amount, amount_xlm, placed_at, tx_hash, ledger_sequence)
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
-         ON CONFLICT (tx_hash) DO NOTHING`,
+        ON CONFLICT (tx_hash) DO NOTHING
+        RETURNING tx_hash`,
         [
           p.market_id,
           p.bettor_address,
@@ -126,16 +128,18 @@ export class StellarEventProcessor implements EventProcessor {
           event.ledger_sequence,
         ]
       );
-      const col =
-        p.side === 'fighter_a' ? 'pool_a' : p.side === 'fighter_b' ? 'pool_b' : 'pool_draw';
-      await client.query(
-        `UPDATE markets
-          SET ${col}      = ${col} + $1,
-              total_pool  = total_pool + $1,
-              updated_at  = NOW()
-        WHERE market_id   = $2`,
-        [p.amount, p.market_id]
-      );
+      if (insertedBet.rows.length > 0) {
+        const col =
+          p.side === 'fighter_a' ? 'pool_a' : p.side === 'fighter_b' ? 'pool_b' : 'pool_draw';
+        await client.query(
+          `UPDATE markets
+            SET ${col}      = ${col} + $1,
+                total_pool  = total_pool + $1,
+                updated_at  = NOW()
+          WHERE market_id   = $2`,
+          [p.amount, p.market_id]
+        );
+      }
       await client.query('COMMIT');
     } catch (err) {
       await client.query('ROLLBACK');
@@ -143,6 +147,9 @@ export class StellarEventProcessor implements EventProcessor {
     } finally {
       client.release();
     }
+
+    const { engagementService } = await import('../services/engagement.service');
+    await engagementService.recordBetPlaced(p.bettor_address, event.tx_hash);
   }
 
   private async handleMarketLocked(event: RawStellarEvent): Promise<void> {
@@ -163,6 +170,18 @@ export class StellarEventProcessor implements EventProcessor {
           SET status = 'resolved', outcome = $1, resolved_at = $2, oracle_used = $3, updated_at = NOW()
         WHERE market_id = $4`,
         [p.outcome, event.ledger_close_time, p.oracle_address ?? null, p.market_id]
+      );
+
+      await enqueueWebhookEvent(
+        client,
+        'market.resolved',
+        event.tx_hash || `${p.market_id}:${event.ledger_close_time}`,
+        {
+          id: event.tx_hash,
+          type: 'market.resolved',
+          created_at: event.ledger_close_time,
+          data: p,
+        },
       );
 
       await client.query(

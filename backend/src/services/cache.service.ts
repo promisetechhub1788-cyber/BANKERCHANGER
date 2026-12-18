@@ -9,6 +9,8 @@ import { logger } from '../utils/logger';
 
 export { redis };
 
+import { cacheHitsTotal, cacheMissesTotal } from './metrics.service';
+
 /**
  * Get a value from cache by key.
  * Returns null if key doesn't exist or Redis is unavailable.
@@ -16,9 +18,14 @@ export { redis };
 export async function get<T>(key: string): Promise<T | null> {
   try {
     const data = await redis.get(key);
-    return data ? (JSON.parse(data) as T) : null;
+    if (data) {
+      cacheHitsTotal.inc();
+      return JSON.parse(data) as T;
+    }
+    return null;
   } catch (err) {
     logger.warn({ err, key }, 'cache.get: Redis unavailable, bypassing cache');
+    cacheMissesTotal.inc({ reason: 'redis_unavailable' });
     return null;
   }
 }
@@ -83,6 +90,7 @@ export async function getOrSet<T>(
     // Try to get from cache first
     const cached = await get<T>(key);
     if (cached !== null) {
+      cacheHitsTotal.inc();
       return cached;
     }
 
@@ -95,6 +103,7 @@ export async function getOrSet<T>(
     return value;
   } catch (err) {
     logger.warn({ err, key }, 'cache.getOrSet: Error, computing without cache');
+    cacheMissesTotal.inc({ reason: 'redis_unavailable' });
     // If cache operations fail, just compute and return
     return compute();
   }

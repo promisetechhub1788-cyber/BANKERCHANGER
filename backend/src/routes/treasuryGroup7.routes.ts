@@ -1,9 +1,10 @@
 import { Router, Request, Response, NextFunction } from 'express';
 import { validateBody, validateQuery } from '../api/middleware/validate';
-import { requireAdminJwt } from '../middleware/requireAdminJwt.middleware';
+import { requireAdmin } from '../middleware/admin.middleware';
 import { rateLimit } from '../middleware/rate-limit.middleware';
 import { pool } from '../config/db';
 import { AppError } from '../utils/AppError';
+import * as StellarService from '../services/StellarService';
 import {
   withdrawTreasuryGroup7BodySchema,
   distributeFeesGroup7BodySchema,
@@ -73,11 +74,26 @@ router.get(
 router.post(
   '/withdraw',
   rateLimit({ windowMs: 60_000, max: 10, keyBy: 'ip' }),
-  requireAdminJwt,
+  requireAdmin,
   validateBody(withdrawTreasuryGroup7BodySchema),
   async (req: Request, res: Response, next: NextFunction): Promise<void> => {
     try {
       const body = req.body as WithdrawTreasuryGroup7Body;
+
+      // Validate withdrawal amount against advisory treasury balance (Issue #679)
+      const currentBalance = await StellarService.getTreasuryBalance();
+      if (BigInt(body.amount_stroops) > BigInt(currentBalance)) {
+        res.status(400).json({
+          success: false,
+          error: 'Insufficient treasury balance',
+          message: 'Insufficient treasury balance',
+          data: {
+            requested_stroops: body.amount_stroops,
+            current_balance_stroops: currentBalance,
+          },
+        });
+        return;
+      }
 
       const client = await pool.connect().catch(() => null);
       let txRecord;
@@ -132,7 +148,7 @@ router.post(
 router.post(
   '/distribute-fees',
   rateLimit({ windowMs: 60_000, max: 10, keyBy: 'ip' }),
-  requireAdminJwt,
+  requireAdmin,
   validateBody(distributeFeesGroup7BodySchema),
   async (req: Request, res: Response, next: NextFunction): Promise<void> => {
     try {
@@ -197,7 +213,7 @@ router.get(
 router.patch(
   '/fee-splits',
   rateLimit({ windowMs: 60_000, max: 10, keyBy: 'ip' }),
-  requireAdminJwt,
+  requireAdmin,
   validateBody(updateFeeSplitsGroup7BodySchema),
   async (req: Request, res: Response, next: NextFunction): Promise<void> => {
     try {
